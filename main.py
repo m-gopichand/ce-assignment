@@ -17,7 +17,6 @@ from prompt import (
     ANSWER_PROMPT,
     CLARIFICATION_FALLBACK,
     IDENTIFY_PROMPT,
-    ROUTE_HUMAN_PROMPT,
     ROUTE_PROMPT,
 )
 from tools import get_country, load_env
@@ -29,12 +28,8 @@ class AgentState(MessagesState):
 
 
 class RouteDecision(BaseModel):
-    ambiguous: bool = Field(
-        description="True only when a missing name can mean more than one real country."
-    )
-    question: str = Field(
-        description="A clarification question that names the possible countries. Empty when ambiguous is false."
-    )
+    ambiguous: bool = Field(description="Whether the user must choose between countries.")
+    question: str = Field(description="The choice question, or empty.")
 
 
 def message_text(message) -> str:
@@ -53,10 +48,8 @@ def message_text(message) -> str:
 
 
 def model() -> ChatOpenAI:
-    return ChatOpenAI(
-        model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
-        temperature=0,
-    )
+    name = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+    return ChatOpenAI(model=name)
 
 
 def latest_lookups(messages: list) -> list[dict]:
@@ -91,8 +84,21 @@ def latest_lookups(messages: list) -> list[dict]:
 
 
 def identify(state: AgentState) -> dict:
+    clarification = (state.get("clarification") or "").strip()
+    if clarification:
+        situation = (
+            f"The user was asked {json.dumps(clarification)}. "
+            "The latest message is their reply."
+        )
+    else:
+        situation = (
+            "The messages are the user's question. Nothing has been looked up yet."
+        )
     response = model().bind_tools([get_country], tool_choice="any").invoke(
-        [SystemMessage(content=IDENTIFY_PROMPT), *state["messages"]]
+        [
+            SystemMessage(content=IDENTIFY_PROMPT.format(situation=situation)),
+            *state["messages"],
+        ]
     )
     return {"messages": [response]}
 
@@ -104,8 +110,8 @@ def route(state: AgentState) -> Command[Literal["clarify", "answer"]]:
 
     decision = model().with_structured_output(RouteDecision).invoke(
         [
-            SystemMessage(content=ROUTE_PROMPT.format(missing=json.dumps(missing))),
-            HumanMessage(content=ROUTE_HUMAN_PROMPT),
+            SystemMessage(content=ROUTE_PROMPT),
+            HumanMessage(content=json.dumps(missing)),
         ]
     )
     if decision.ambiguous:

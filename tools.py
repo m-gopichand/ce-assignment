@@ -4,6 +4,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Annotated
 
 from langchain.tools import tool
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
@@ -51,8 +52,18 @@ def _fetch_country(name: str) -> dict:
 
 
 @tool
-def get_country(name: str) -> str:
-    """Look up one country by the exact common name given. Pass the name through unchanged and do not guess a more specific country. Returns name, capital, population, currencies, languages, region, and area."""
+def get_country(
+    name: Annotated[
+        str,
+        "Sent to the API exactly as given.",
+    ],
+) -> str:
+    """Look up one country by its common name.
+
+    Returns JSON. A match has found, name, official_name, capitals, population,
+    currencies, languages, region, subregion, and area_km2. A miss is
+    {"found": false, "name": "<the name given>"}.
+    """
     load_env()
     body = _fetch_country(name)
     objects = (body.get("data") or {}).get("objects") or []
