@@ -25,3 +25,8 @@ htmlcov/
 # OS
 .DS_Store
 Thumbs.db
+
+# Checkpoints
+data/*.sqlite
+data/*.sqlite-wal
+data/*.sqlite-shm

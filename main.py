@@ -1,13 +1,12 @@
 import json
 import os
-import sys
-import uuid
+from functools import lru_cache
 from typing import Literal
 
 from langchain.messages import HumanMessage, SystemMessage
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_openai import ChatOpenAI
-from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import Command, interrupt
@@ -19,7 +18,7 @@ from prompt import (
     IDENTIFY_PROMPT,
     ROUTE_PROMPT,
 )
-from tools import get_country, load_env
+from tools import get_country
 
 
 class AgentState(MessagesState):
@@ -47,9 +46,16 @@ def message_text(message) -> str:
     return str(content).strip()
 
 
-def model() -> ChatOpenAI:
+@lru_cache(maxsize=2)
+def model(*, reasoning: bool = False) -> ChatOpenAI:
     name = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
-    return ChatOpenAI(model=name)
+    if reasoning:
+        return ChatOpenAI(
+            model=name,
+            streaming=True,
+            reasoning={"effort": "low", "summary": "auto"},
+        )
+    return ChatOpenAI(model=name, streaming=True)
 
 
 def latest_lookups(messages: list) -> list[dict]:
@@ -83,7 +89,7 @@ def latest_lookups(messages: list) -> list[dict]:
     return lookups
 
 
-def identify(state: AgentState) -> dict:
+async def identify(state: AgentState) -> dict:
     clarification = (state.get("clarification") or "").strip()
     if clarification:
         situation = (
@@ -94,25 +100,33 @@ def identify(state: AgentState) -> dict:
         situation = (
             "The messages are the user's question. Nothing has been looked up yet."
         )
-    response = model().bind_tools([get_country], tool_choice="any").invoke(
-        [
-            SystemMessage(content=IDENTIFY_PROMPT.format(situation=situation)),
-            *state["messages"],
-        ]
+    response = await (
+        model(reasoning=True)
+        .bind_tools([get_country], tool_choice="any")
+        .ainvoke(
+            [
+                SystemMessage(content=IDENTIFY_PROMPT.format(situation=situation)),
+                *state["messages"],
+            ]
+        )
     )
     return {"messages": [response]}
 
 
-def route(state: AgentState) -> Command[Literal["clarify", "answer"]]:
+async def route(state: AgentState) -> Command[Literal["clarify", "answer"]]:
     missing = [item for item in latest_lookups(state["messages"]) if not item.get("found")]
     if not missing:
         return Command(update={"clarification": ""}, goto="answer")
 
-    decision = model().with_structured_output(RouteDecision).invoke(
-        [
-            SystemMessage(content=ROUTE_PROMPT),
-            HumanMessage(content=json.dumps(missing)),
-        ]
+    decision = await (
+        model()
+        .with_structured_output(RouteDecision)
+        .ainvoke(
+            [
+                SystemMessage(content=ROUTE_PROMPT),
+                HumanMessage(content=json.dumps(missing)),
+            ]
+        )
     )
     if decision.ambiguous:
         question = decision.question.strip() or CLARIFICATION_FALLBACK
@@ -125,14 +139,14 @@ def clarify(state: AgentState) -> dict:
     return {"messages": [HumanMessage(content=str(reply))]}
 
 
-def answer(state: AgentState) -> dict:
-    response = model().invoke(
+async def answer(state: AgentState) -> dict:
+    response = await model(reasoning=True).ainvoke(
         [SystemMessage(content=ANSWER_PROMPT), *state["messages"]]
     )
     return {"messages": [response], "answer": message_text(response)}
 
 
-def build_graph():
+def build_graph(checkpointer: BaseCheckpointSaver):
     graph = StateGraph(AgentState)
     graph.add_node("identify", identify)
     graph.add_node("tools", ToolNode([get_country]))
@@ -148,41 +162,4 @@ def build_graph():
     graph.add_edge("tools", "route")
     graph.add_edge("clarify", "identify")
     graph.add_edge("answer", END)
-    return graph.compile(checkpointer=InMemorySaver())
-
-
-def run_question(graph, question: str) -> str:
-    config = {"configurable": {"thread_id": str(uuid.uuid4())}}
-    result = graph.invoke(
-        {
-            "messages": [HumanMessage(content=question)],
-            "answer": "",
-            "clarification": "",
-        },
-        config,
-    )
-    while result.get("__interrupt__"):
-        prompt = result["__interrupt__"][0].value
-        print(prompt)
-        try:
-            reply = input("> ").strip()
-        except EOFError:
-            print()
-            return ""
-        result = graph.invoke(Command(resume=reply), config)
-    print(result["answer"])
-    return result["answer"]
-
-
-def main() -> None:
-    load_env()
-    question = " ".join(sys.argv[1:]).strip()
-    if not question:
-        question = input("Question: ").strip()
-    if not question:
-        return
-    run_question(build_graph(), question)
-
-
-if __name__ == "__main__":
-    main()
+    return graph.compile(checkpointer=checkpointer)
