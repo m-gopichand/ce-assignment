@@ -12,13 +12,14 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import Command, interrupt
 from pydantic import BaseModel, Field
 
-from prompt import (
+from .prompt import (
     ANSWER_PROMPT,
     CLARIFICATION_FALLBACK,
     IDENTIFY_PROMPT,
+    INTENT_PROMPT,
     ROUTE_PROMPT,
 )
-from tools import get_country
+from .tools import get_country
 
 
 class AgentState(MessagesState):
@@ -29,6 +30,18 @@ class AgentState(MessagesState):
 class RouteDecision(BaseModel):
     ambiguous: bool = Field(description="Whether the user must choose between countries.")
     question: str = Field(description="The choice question, or empty.")
+
+
+class IntentDecision(BaseModel):
+    kind: Literal["country", "social", "refuse"] = Field(
+        description=(
+            "country for a country question, social for a greeting or a question "
+            "about the assistant, refuse for anything else."
+        )
+    )
+    reply: str = Field(
+        description="The reply when kind is social or refuse. Empty when kind is country."
+    )
 
 
 def message_text(message) -> str:
@@ -87,6 +100,34 @@ def latest_lookups(messages: list) -> list[dict]:
                 payload.setdefault("name", requested)
         lookups.append(payload)
     return lookups
+
+
+def apply_intent(decision: IntentDecision) -> Command[Literal["identify", "__end__"]]:
+    if decision.kind == "country":
+        return Command(goto="identify")
+    text = decision.reply.strip()
+    return Command(
+        update={
+            "messages": [AIMessage(content=text)],
+            "answer": text,
+            "clarification": "",
+        },
+        goto=END,
+    )
+
+
+async def intent(state: AgentState) -> Command[Literal["identify", "__end__"]]:
+    decision = await (
+        model()
+        .with_structured_output(IntentDecision)
+        .ainvoke(
+            [
+                SystemMessage(content=INTENT_PROMPT),
+                *state["messages"],
+            ]
+        )
+    )
+    return apply_intent(decision)
 
 
 async def identify(state: AgentState) -> dict:
@@ -148,12 +189,13 @@ async def answer(state: AgentState) -> dict:
 
 def build_graph(checkpointer: BaseCheckpointSaver):
     graph = StateGraph(AgentState)
+    graph.add_node("intent", intent)
     graph.add_node("identify", identify)
     graph.add_node("tools", ToolNode([get_country]))
     graph.add_node("route", route)
     graph.add_node("clarify", clarify)
     graph.add_node("answer", answer)
-    graph.add_edge(START, "identify")
+    graph.add_edge(START, "intent")
     graph.add_conditional_edges(
         "identify",
         tools_condition,

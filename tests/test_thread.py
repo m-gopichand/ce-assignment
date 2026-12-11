@@ -1,19 +1,16 @@
 import asyncio
 import json
-import os
-import tempfile
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 
-import app as app_module
+import backend.app as app_module
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import Interrupt
 
-from app import collect_threads, thread_summary, thread_title, thread_view
+from backend.app import collect_threads, thread_summary, thread_title, thread_view
 
 
 FRANCE = {
@@ -223,15 +220,9 @@ class ThreadSummaryTests(unittest.TestCase):
 class ThreadRouteTests(unittest.TestCase):
     def setUp(self):
         self.original = app_module.graph
-        self.original_db = os.environ.get("CHECKPOINT_DB")
-        os.environ["CHECKPOINT_DB"] = ":memory:"
 
     def tearDown(self):
         app_module.graph = self.original
-        if self.original_db is None:
-            os.environ.pop("CHECKPOINT_DB", None)
-        else:
-            os.environ["CHECKPOINT_DB"] = self.original_db
 
     def test_page_and_thread_route(self):
         class SnapshotGraph:
@@ -333,44 +324,42 @@ def _keep(state: MessagesState) -> dict:
 
 
 class CheckpointHistoryTests(unittest.TestCase):
-    def test_sqlite_list_skips_blank_threads_and_delete_removes_one(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = str(Path(directory) / "checkpoints.sqlite")
-            asyncio.run(self.exercise(path))
+    def test_list_skips_blank_threads_and_delete_removes_one(self):
+        asyncio.run(self.exercise())
 
-    async def exercise(self, path: str) -> None:
+    async def exercise(self) -> None:
         original = app_module.graph
         try:
-            async with AsyncSqliteSaver.from_conn_string(path) as saver:
-                graph = StateGraph(MessagesState)
-                graph.add_node("keep", _keep)
-                graph.add_edge(START, "keep")
-                graph.add_edge("keep", END)
-                app_module.graph = graph.compile(checkpointer=saver)
-                await app_module.graph.ainvoke(
-                    {"messages": [HumanMessage(content="Tell me about Georgia")]},
-                    {"configurable": {"thread_id": "older"}},
-                )
-                await asyncio.sleep(0.02)
-                await app_module.graph.ainvoke(
-                    {"messages": [HumanMessage(content="What is the capital of France?")]},
-                    {"configurable": {"thread_id": "newer"}},
-                )
-                await app_module.graph.ainvoke(
-                    {"messages": [HumanMessage(content="   ")]},
-                    {"configurable": {"thread_id": "blank"}},
-                )
-                listed = await collect_threads()
-                self.assertEqual(
-                    [item["title"] for item in listed],
-                    ["What is the capital of France?", "Tell me about Georgia"],
-                )
-                self.assertTrue(listed[0]["updated_at"])
-                await saver.adelete_thread("newer")
-                remaining = await collect_threads()
-                self.assertEqual(
-                    [item["thread_id"] for item in remaining],
-                    ["older"],
-                )
+            saver = InMemorySaver()
+            graph = StateGraph(MessagesState)
+            graph.add_node("keep", _keep)
+            graph.add_edge(START, "keep")
+            graph.add_edge("keep", END)
+            app_module.graph = graph.compile(checkpointer=saver)
+            await app_module.graph.ainvoke(
+                {"messages": [HumanMessage(content="Tell me about Georgia")]},
+                {"configurable": {"thread_id": "older"}},
+            )
+            await asyncio.sleep(0.02)
+            await app_module.graph.ainvoke(
+                {"messages": [HumanMessage(content="What is the capital of France?")]},
+                {"configurable": {"thread_id": "newer"}},
+            )
+            await app_module.graph.ainvoke(
+                {"messages": [HumanMessage(content="   ")]},
+                {"configurable": {"thread_id": "blank"}},
+            )
+            listed = await collect_threads()
+            self.assertEqual(
+                [item["title"] for item in listed],
+                ["What is the capital of France?", "Tell me about Georgia"],
+            )
+            self.assertTrue(listed[0]["updated_at"])
+            await saver.adelete_thread("newer")
+            remaining = await collect_threads()
+            self.assertEqual(
+                [item["thread_id"] for item in remaining],
+                ["older"],
+            )
         finally:
             app_module.graph = original

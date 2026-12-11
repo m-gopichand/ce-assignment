@@ -1,11 +1,12 @@
 import json
-import os
 import unittest
 from types import SimpleNamespace
 
-import app as app_module
+import backend.app as app_module
+from backend.main import IntentDecision, apply_intent
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessageChunk
+from langgraph.graph import END
 from langgraph.types import Command, Interrupt
 
 
@@ -63,15 +64,9 @@ class ScriptedGraph:
 class ChatStreamTests(unittest.TestCase):
     def setUp(self):
         self.original = app_module.graph
-        self.original_db = os.environ.get("CHECKPOINT_DB")
-        os.environ["CHECKPOINT_DB"] = ":memory:"
 
     def tearDown(self):
         app_module.graph = self.original
-        if self.original_db is None:
-            os.environ.pop("CHECKPOINT_DB", None)
-        else:
-            os.environ["CHECKPOINT_DB"] = self.original_db
 
     def test_health(self):
         with TestClient(app_module.app) as client:
@@ -272,6 +267,39 @@ class ChatStreamTests(unittest.TestCase):
         events = parse_sse(response.text)
         self.assertEqual([name for name, _ in events], ["thread", "error"])
         self.assertEqual(events[1][1], {"message": "model unavailable"})
+
+    def test_intent_update_streams_its_reply(self):
+        reply = "I look up countries and can share the capital and population."
+        events = app_module.map_part(
+            {
+                "type": "updates",
+                "ns": (),
+                "data": {"intent": {"answer": reply}},
+            },
+            "thread-1",
+            {},
+        )
+        self.assertEqual(events, [("text", {"text": reply})])
+
+
+class IntentDecisionTests(unittest.TestCase):
+    def test_country_continues_to_lookup(self):
+        command = apply_intent(IntentDecision(kind="country", reply="Paris"))
+        self.assertEqual(command.goto, "identify")
+        self.assertIsNone(command.update)
+
+    def test_social_and_refuse_end_with_the_reply(self):
+        cases = (
+            ("social", "Hi. I look up countries."),
+            ("refuse", "I can't help with code. I look up countries."),
+        )
+        for kind, reply in cases:
+            with self.subTest(kind=kind):
+                command = apply_intent(IntentDecision(kind=kind, reply=f"  {reply}  "))
+                self.assertEqual(command.goto, END)
+                self.assertEqual(command.update["answer"], reply)
+                self.assertEqual(command.update["clarification"], "")
+                self.assertEqual(command.update["messages"][0].content, reply)
 
 
 if __name__ == "__main__":

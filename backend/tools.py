@@ -14,7 +14,7 @@ USER_AGENT = "Mozilla/5.0 (compatible; CountryAgent/1.0)"
 
 
 def load_env() -> None:
-    path = Path(__file__).resolve().parent / ".env"
+    path = Path(__file__).resolve().parent.parent / ".env"
     if not path.exists():
         return
     for line in path.read_text().splitlines():

@@ -1,5 +1,4 @@
 import json
-import os
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -11,27 +10,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langchain.messages import HumanMessage
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from pydantic import BaseModel, field_validator
 
-from main import build_graph, message_text
-from tools import load_env
+from .main import build_graph, message_text
+from .tools import load_env
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
 load_env()
 
 graph = None
-
-
-def checkpoint_path() -> str:
-    override = os.environ.get("CHECKPOINT_DB", "").strip()
-    if override:
-        return override
-    path = Path(__file__).resolve().parent / "data" / "checkpoints.sqlite"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return str(path)
 
 
 @asynccontextmanager
@@ -40,12 +30,11 @@ async def lifespan(_app: FastAPI):
     if graph is not None:
         yield
         return
-    async with AsyncSqliteSaver.from_conn_string(checkpoint_path()) as saver:
-        graph = build_graph(saver)
-        try:
-            yield
-        finally:
-            graph = None
+    graph = build_graph(InMemorySaver())
+    try:
+        yield
+    finally:
+        graph = None
 
 
 app = FastAPI(title="Country agent", lifespan=lifespan)
@@ -304,6 +293,7 @@ async def collect_threads() -> list[dict]:
         summary = thread_summary(thread_id, snapshot)
         if summary is not None:
             items.append(summary)
+    items.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
     return items
 
 
@@ -361,14 +351,21 @@ def map_part(part: dict, thread_id: str, tool_names: dict[str, str]) -> list[tup
             )
         return events
 
-    if kind == "updates" and isinstance(data, dict) and "__interrupt__" in data:
-        for item in data["__interrupt__"] or ():
-            events.append(
-                (
-                    "interrupt",
-                    {"thread_id": thread_id, "question": interrupt_question(item)},
+    if kind == "updates" and isinstance(data, dict):
+        if "__interrupt__" in data:
+            for item in data["__interrupt__"] or ():
+                events.append(
+                    (
+                        "interrupt",
+                        {"thread_id": thread_id, "question": interrupt_question(item)},
+                    )
                 )
-            )
+        intent = data.get("intent")
+        if isinstance(intent, dict):
+            text = intent.get("answer")
+            if isinstance(text, str) and text:
+                events.append(("text", {"text": text}))
+        return events
     return events
 
 

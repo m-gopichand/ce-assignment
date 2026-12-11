@@ -1,10 +1,8 @@
 import asyncio
-import tempfile
 import unittest
-from pathlib import Path
 
 from langchain_core.messages import HumanMessage
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 
 
@@ -20,18 +18,15 @@ def compile_graph(saver):
     return graph.compile(checkpointer=saver)
 
 
-async def round_trip(path: str) -> None:
+async def round_trip() -> None:
     config = {"configurable": {"thread_id": "thread-1"}}
-    async with AsyncSqliteSaver.from_conn_string(path) as saver:
-        graph = compile_graph(saver)
-        await graph.ainvoke(
-            {"messages": [HumanMessage(content="hello")]},
-            config,
-        )
-
-    async with AsyncSqliteSaver.from_conn_string(path) as saver:
-        graph = compile_graph(saver)
-        snapshot = await graph.aget_state(config)
+    saver = InMemorySaver()
+    graph = compile_graph(saver)
+    await graph.ainvoke(
+        {"messages": [HumanMessage(content="hello")]},
+        config,
+    )
+    snapshot = await graph.aget_state(config)
 
     messages = snapshot.values["messages"]
     assert len(messages) == 1
@@ -39,10 +34,8 @@ async def round_trip(path: str) -> None:
 
 
 class CheckpointTests(unittest.TestCase):
-    def test_thread_survives_a_new_connection(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = str(Path(directory) / "checkpoints.sqlite")
-            asyncio.run(round_trip(path))
+    def test_thread_stays_on_the_in_memory_checkpointer(self):
+        asyncio.run(round_trip())
 
 
 if __name__ == "__main__":
